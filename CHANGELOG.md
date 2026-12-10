@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Power BI connector offers *OAuth 2.0 sign-in*: Power BI opens the
+  identity provider's sign-in page, and the connector obtains an access token
+  through the authorization code flow with PKCE and passes it to the driver as
+  `AccessToken`. Power BI refreshes the token itself, so a report keeps working
+  after the access token expires. Two new fields in the connection dialog,
+  *OAuth issuer URL* and *OAuth client ID*, name the identity provider and the
+  client registered there for Power BI; the endpoints are read from the
+  issuer's OpenID Connect discovery document. Verified in Power BI Desktop
+  against Keycloak. `connector/README.md` lists what the identity provider
+  needs to be set up with.
+
+### Changed
+
+- **Breaking (Power BI connector only):** the connector's data source now
+  includes the two OAuth fields, so Power BI treats a report built with an
+  earlier connector version as a new data source and asks for its credentials
+  once more. After they are entered the report opens and loads its data as
+  before, including from the *Recent files* list. Opening such a report from
+  *Recent files* before the credentials were re-entered failed with "Something
+  went wrong — Value cannot be null. Parameter name: Non-null assertion
+  failure". Instead, open each such report once through **File > Open >
+  Browse** and enter the credentials when Power BI asks for them. The ODBC
+  driver, DSNs and other ODBC applications are unaffected.
+- `User` is now optional when an `AccessToken` (or its alias `Token`) is
+  given. The token names the identity, as the login does under
+  `ExternalAuthentication`, so `X-Trino-User` is left off and Trino takes the
+  user from the token.
+
 ### Removed
 
 - The Power BI connector no longer offers the *External authentication* and

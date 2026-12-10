@@ -27,6 +27,7 @@ with it.
 """
 
 import argparse
+import hashlib
 import http.server
 import os
 import re
@@ -330,8 +331,12 @@ def deploy(session, gateway: str, dll_path: Path):
         # .Replace rather than -replace, so that neither side is a regex. A
         # path separator is not a pattern, and -replace would make the
         # substitution depend on .NET replacement-pattern rules.
+        # `Stop`, because a failed write is otherwise a non-terminating error:
+        # the loop carries on and the command still exits 0. That is what a
+        # running Power BI Desktop produces, since it keeps the DLL loaded.
         r = session.run_ps(
             f'$ProgressPreference = "SilentlyContinue"; '
+            f'$ErrorActionPreference = "Stop"; '
             f'foreach ($f in @({names})) {{ '
             f'  $dest = Join-Path "{REMOTE_DIR}" $f.Replace("/", "\\"); '
             f'  New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null; '
@@ -342,7 +347,53 @@ def deploy(session, gateway: str, dll_path: Path):
             print(f"ERROR: file download failed:\n{r.std_err.decode()}", file=sys.stderr)
             sys.exit(1)
 
+    verify_deployed(session, files)
     print(f"  {len(files)} files, DLL {dll_path.stat().st_size / 1024:.0f} KB")
+
+
+def verify_deployed(session, files: dict[str, Path]):
+    """Compare every deployed file's SHA-256 on the VM with the host's copy.
+
+    The download reporting success is not evidence that the VM now runs this
+    build. A suite that ran against a file left over from an earlier deploy
+    reports on that file and looks exactly like a pass, so a mismatch stops the
+    run before any suite starts.
+    """
+    expected = {name: sha256_of(path) for name, path in files.items()}
+    names = ", ".join(ps_quote(name) for name in files)
+    r = session.run_ps(
+        f'foreach ($f in @({names})) {{ '
+        f'  $dest = Join-Path "{REMOTE_DIR}" $f.Replace("/", "\\"); '
+        f'  $h = if (Test-Path -LiteralPath $dest) {{ (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash }} else {{ "MISSING" }}; '
+        f'  "$f`t$h" '
+        f'}}'
+    )
+    actual = dict(
+        line.split("\t", 1)
+        for line in r.std_out.decode(errors="replace").splitlines()
+        if "\t" in line
+    )
+    mismatched = [
+        f"{name}: VM has {actual.get(name, 'no answer')}, host has {digest}"
+        for name, digest in expected.items()
+        if actual.get(name, "").lower() != digest
+    ]
+    if r.status_code != 0 or mismatched:
+        print(
+            "ERROR: the VM does not hold the files just deployed. A running "
+            "Power BI Desktop keeps the driver DLL loaded; close it and retry.\n  "
+            + "\n  ".join(mismatched or [r.std_err.decode(errors="replace")]),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def map_trino_hostname(session, gateway: str):

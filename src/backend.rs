@@ -99,9 +99,10 @@ fn login_deadline(login_timeout: Option<u32>) -> Option<Duration> {
 /// The name to report as `SQL_USER_NAME`, which the spec defines as "the name
 /// used in a particular database, which can be different from the login name".
 ///
-/// The two differ here. Under `ExternalAuthentication` there is no `User` at
-/// all, since `connect` calls `ClientBuilder::without_user`, and the
-/// coordinator derives the identity from the token: the connection string names
+/// The two differ here. Under `ExternalAuthentication`, or with an access token
+/// and no `User`, there is no `User` at all, since `connect` calls
+/// `ClientBuilder::without_user`, and the coordinator derives the identity from
+/// the login or the token: the connection string names
 /// nobody while the session runs as somebody. So `probed`, Trino's own
 /// `current_user` as read by [`probe_session`], wins whenever it is available,
 /// for the reason [`TrinoBackend::current_catalog`] reads the session.
@@ -1583,10 +1584,10 @@ impl Backend for TrinoBackend {
         // `source` is what Trino's query history and its resource-group rules
         // see; `client_tags` is what those rules match on. Both are set before
         // anything else so a query is attributable even if the rest fails.
-        // No user means `ExternalAuthentication`: the identity provider decides
-        // who the session runs as, and `X-Trino-User` is left off so Trino takes
-        // the user from the authenticated identity rather than reading an
-        // invented name as an impersonation attempt.
+        // No user means `ExternalAuthentication` or an access token: the login
+        // or the token decides who the session runs as, and `X-Trino-User` is
+        // left off so Trino takes the user from the authenticated identity
+        // rather than reading an invented name as an impersonation attempt.
         let mut builder = match p.user() {
             Some(user) => ClientBuilder::new(user, p.host()),
             None => ClientBuilder::without_user(p.host()),

@@ -467,8 +467,11 @@ applications set login timeouts assuming a machine round trip, and a tool
 defaulting to 15s would abort every login while the user was still typing.
 `ExternalAuthenticationTimeout` bounds it instead.
 
-**`User` is optional under `ExternalAuthentication`, and `X-Trino-User` is then
-left off entirely.**
+**`User` is optional under `ExternalAuthentication` and with an `AccessToken`
+(or its `Token` alias), and `X-Trino-User` is then left off entirely.** A bearer
+token names the identity exactly as the interactive login does, so the same
+reasoning applies; `connect_params` accepts a missing `User` when either is
+present and reports `MissingParam` otherwise.
 
 Trino settles why in `HttpRequestSessionContextFactory`. The header is
 *optional* whenever a request carries an authenticated identity. The user falls
@@ -495,11 +498,11 @@ would instead run the session as somebody else, silently. Asking the operator to
 invent one is therefore not a safe default, which is why `connect` calls
 `ClientBuilder::without_user` when none is given.
 
-A `User` supplied *alongside* `ExternalAuthentication` is still honoured. One
-that matches the provider's mapping is harmless, and one that does not is the
-application asking for impersonation, which Trino judges on its own rules.
-`SessionUser` is unaffected: naming somebody to run as while authenticating as
-yourself is what it is for.
+A `User` supplied *alongside* `ExternalAuthentication` or an `AccessToken` is
+still honoured. One that matches the provider's mapping is harmless, and one
+that does not is the application asking for impersonation, which Trino judges
+on its own rules. `SessionUser` is unaffected: naming somebody to run as while
+authenticating as yourself is what it is for.
 
 This needs `trino-rust-client` to be able to omit the header at all.
 `Session::user` is `Option<String>` and `ClientBuilder::without_user` exists for
@@ -619,15 +622,17 @@ clause, so an empty answer is a non-answer to an application rendering
 
 **`SQL_USER_NAME` is probed, not taken from `User`.** The spec defines it as
 "the name used in a particular database, which can be different from the login
-name", and here it does differ. Under `ExternalAuthentication` there is no
-`User` at all, since `connect` calls `ClientBuilder::without_user`, and the
-coordinator derives the identity from the token: the connection string names
-nobody while the session runs as somebody. `SessionUser` is the other direction,
-but only where the deployment grants impersonation. Against the test stack it is
-refused at connect with `Access Denied: User admin cannot impersonate user
-analyst`, which is the same rule `suites/test_oauth.py` measures for a
-disagreeing `User`. So **`SessionUser` cannot be demonstrated here** and the
-`ExternalAuthentication` case is the one that carries the argument.
+name", and here it does differ. Under `ExternalAuthentication`, or with an
+`AccessToken` and no `User`, there is no `User` at all, since `connect` calls
+`ClientBuilder::without_user`, and the coordinator derives the identity from
+the token: the connection string names nobody while the session runs as
+somebody. `SessionUser` is the other direction, but only where the deployment
+grants impersonation. Against the test stack it is refused at connect with
+`Access Denied: User admin cannot impersonate user analyst`, which is the same
+rule `suites/test_oauth.py` measures for a disagreeing `User`. So **`SessionUser` cannot be demonstrated here** and the
+`ExternalAuthentication` and token-only cases carry the argument.
+`suites/test_oauth.py` asserts the token-only one: a bearer token and no
+`User` yields the token's identity as `SQL_USER_NAME`.
 
 `session_user_name` orders the fallbacks for a failed probe: `SessionUser`, then
 `User`, then empty. `SessionUser` comes first because a connection that carried
@@ -1518,13 +1523,16 @@ doubt.
 | `28000` for a login the identity provider refuses, and for one nobody completes | `a_refused_login_reports_28000`, `an_abandoned_login_times_out` |
 | `ExternalAuthenticationTimeout` firing, measured against the elapsed time | `an_abandoned_login_times_out` |
 | Both sides of the *DriverCompletion* gate, including through unixODBC | `noprompt_is_refused`, `the_driver_manager_forwards_the_completion` |
+| A Power BI style token (public `powerbi` client, authorization code + S256 PKCE, no secret) is accepted as `AccessToken` with no `User` | `a_pkce_token_reaches_trino` |
+| A token whose `aud` names another client is refused with `28000` and a `401`; a token with no `aud` at all is *accepted* by Trino, so the scenario swaps the audience rather than removing it | `a_pkce_token_without_trino_audience_is_refused` |
 
 **A `User` disagreeing with the token is refused, not ignored.** Trino's default
 system access control denies `checkCanImpersonateUser`, so the connection fails
 with `28000` and `Access Denied: User admin cannot impersonate user impostor`.
 That is the measured behaviour, and it is why `User` is optional under
-`ExternalAuthentication` and the header is omitted entirely: an operator obliged
-to invent one would have the connection refused for their own account.
+`ExternalAuthentication` or with an `AccessToken`, and the header is omitted
+entirely: an operator obliged to invent one would have the connection refused
+for their own account.
 
 It also constrains the suite. Every scenario expecting a *successful* connect
 has to use the identity provider's own user or none at all, so a fresh
@@ -1940,6 +1948,70 @@ ever applies, brace those three in the connector the way
 `DirectQuery` needs no such check and no option of its own: it is a `Publish`
 capability (`SupportsDirectQuery`), and Power BI draws the Import/DirectQuery
 selector itself.
+
+#### OAuth 2.0 sign-in
+
+The connector's `OAuth` authentication kind runs the authorization code flow
+with PKCE in `StartLogin`, `FinishLogin` and `Refresh`, and hands the access
+token to the driver as `AccessToken`. It exists because the driver's own
+`ExternalAuthentication` cannot run under Power BI, which connects with
+`SQL_DRIVER_NOPROMPT`. `connector/README.md` is the user-facing account; this
+is why it is shaped the way it is.
+
+**The identity provider is two trailing optional parameters,
+`oauthIssuer` and `oauthClientId`, each marked `DataSource.Path = true`.**
+Power BI calls `StartLogin` and `Refresh` with the data source path and nothing
+else: no options record, no other argument. Measured in Power BI Desktop, that
+path is JSON text holding the required parameters plus the optional parameters
+marked `DataSource.Path = true`; a plain optional parameter such as `schema` is
+absent, and a marked one left empty is present as `null`. So the fields cannot
+be advanced options, since `options` never reaches the sign-in, and they cannot
+be ordinary optional parameters either. `OAuthConfig` reads them back with
+`Json.Document(dataSourcePath)[field]`. `StackableTrinoODBCImpl` accepts both and
+passes neither to the driver.
+
+**Adding or removing a path parameter is a breaking change for every existing
+report.** Power BI keys stored credentials on the data source path, so a report
+built with the earlier connector arrives with a path that has no credentials,
+and Power BI asks for them again. Measured: opened through **File > Open >
+Browse** it shows the credential prompt and then works, including from
+*Recent files* afterwards; opened from *Recent files* before that it failed with
+"Value cannot be null. Parameter name: Non-null assertion failure", with no
+repair available inside Power Query. Whether that crash is specific to this
+change was not tested. Treat any future path parameter as a CHANGELOG
+**Breaking** entry, and prefer an advanced option for anything the sign-in does
+not need. The path also means two Trino servers behind different identity
+providers are two data sources with separate credentials, which is intended.
+
+**The endpoints come from OpenID Connect discovery**, read from
+`<issuer>/.well-known/openid-configuration` in `OAuthConfig`, never built from
+the issuer, because identity providers lay them out differently and the token
+endpoint need not share the issuer's host. `StartLogin` passes the token
+endpoint and client ID to `FinishLogin` through `Context` with the PKCE
+verifier; `Refresh` gets no `Context` and reads discovery again. `OAuthConfig`
+refuses an issuer that is not `https` (RFC 6749 sections 3.1 and 3.2) and a
+discovery document whose `issuer` differs from the configured one after
+trailing `/` are trimmed (OpenID Connect Discovery 1.0 section 4.3), so a
+document cannot redirect the sign-in to another provider. It also refuses an
+`authorization_endpoint` or `token_endpoint` that is not `https`.
+
+Three further choices:
+
+- **No identity provider is compiled in.** The `.pq` is public and the `.mez`
+  is a zip anybody can open, so it carries no issuer, client ID or
+  provider-specific path, and no client secret: the client is public and PKCE
+  stands in for the secret.
+- **`OAuth` is listed last in `Authentication`**, so the credential dialog does
+  not open on the one kind that needs the two fields filled in.
+- **`TestConnection` passes both fields through**, positionally, so the path it
+  tests is the one credentials are stored under. Only the Power BI Service calls
+  it, and that path is untested.
+
+The `connector_*` tests in `src/lib.rs` pin the static parts of the above.
+They parse the `.pq`; nothing in this repo runs the sign-in, so a change to it
+is checked in Power BI Desktop against the `oauth` profile's Keycloak, whose
+`powerbi` client is test-only and configured in
+`integration-tests/stack/keycloak/realm-trino.json`.
 
 ### The SBOM
 
