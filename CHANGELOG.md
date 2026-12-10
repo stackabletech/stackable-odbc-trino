@@ -7,10 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The Power BI connector no longer offers the *External authentication* and
+  *External auth timeout (s)* advanced options. Power BI connects with
+  `SQL_DRIVER_NOPROMPT`, under which the driver refuses the interactive browser
+  login, so the option failed every time with "We couldn't authenticate with
+  the credentials provided". The driver's `ExternalAuthentication` key is
+  unchanged for applications that allow a prompt.
+
 ### Security
 
 - Dependency update clearing 27 RustSec advisories in `rustls`, `quinn-proto`,
   `tokio` and `zstd` (via `trino-rust-client`). No driver behaviour changes.
+- Dependency update to `serde_json` 1.0.157 and `url` 2.5.9, clearing
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and
+  RUSTSEC-2026-0592.
 
 ## [0.2.0] — 2026-10-09
 

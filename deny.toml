@@ -17,6 +17,14 @@ ignore = [
     # trino-rust-client. No direct usage in our code, minimal impact.
     # Same ignore as operator-rs.
     "RUSTSEC-2024-0436",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0543
+    # https://rustsec.org/advisories/RUSTSEC-2026-0555
+    # "chrono" and "chrono-tz" are no longer maintained, and no version is
+    # unaffected. Both are direct dependencies of this crate and of
+    # trino-rust-client, so moving to "jiff" or "time" means changing the
+    # client too. Unmaintained advisories, not vulnerabilities.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]
 
 [bans]

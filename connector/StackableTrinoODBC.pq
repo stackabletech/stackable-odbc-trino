@@ -28,14 +28,18 @@ Config_DriverName = "stackable_odbc_trino";
 // each other. AccessToken, ExtraCredentials, ExtraHeaders and ProxyPassword
 // therefore stay on the connection string or the data source, where a
 // credential store can hold them.
+//
+// ExternalAuthentication and ExternalAuthenticationTimeout are absent too.
+// Power BI calls SQLDriverConnectW with SQL_DRIVER_NOPROMPT, under which the
+// driver refuses the interactive login, so the option could only fail.
+// `connector_offers_no_option_that_needs_a_prompt` in src/lib.rs keeps them out.
 Config_AdvancedOptions = {
     "Source", "ClientTags", "Path", "TimeZone", "Locale", "ClientInfo",
     "TraceToken", "SessionUser", "Roles",
     "TlsVerify", "Certificate", "ClientCertificate",
     "SessionProperties", "ResourceEstimates", "ClientCapabilities", "Encoding",
     "Proxy", "ProxyUser",
-    "QueryTimeout", "DisableCompression", "MaxAttempts",
-    "ExternalAuthentication", "ExternalAuthenticationTimeout"
+    "QueryTimeout", "DisableCompression", "MaxAttempts"
 };
 
 // SQL conformance override.
@@ -116,8 +120,6 @@ StackableTrinoODBC.ContentsType = type function (
         Documentation.FieldCaption = "User",
         Documentation.FieldDescription =
             "Ignored when you sign in with a username and password, which supplies its own. "
-            & "Leave it empty under external authentication, where the identity provider "
-            & "decides the identity and a name given here is read as an impersonation request. "
             & "Required otherwise."
     ]),
     optional protocol as (type text meta [
@@ -191,13 +193,7 @@ StackableTrinoODBC.OptionsType = type [
     optional DisableCompression = (type logical meta [
         Documentation.FieldCaption = "Disable compression"
     ]),
-    optional MaxAttempts = (type number meta [Documentation.FieldCaption = "Max attempts"]),
-    optional ExternalAuthentication = (type logical meta [
-        Documentation.FieldCaption = "External authentication"
-    ]),
-    optional ExternalAuthenticationTimeout = (type number meta [
-        Documentation.FieldCaption = "External auth timeout (s)"
-    ])
+    optional MaxAttempts = (type number meta [Documentation.FieldCaption = "Max attempts"])
 ];
 
 StackableTrinoODBCImpl = (
@@ -273,14 +269,10 @@ StackableTrinoODBCImpl = (
         //
         // Under any other credential kind the `User` argument is passed
         // through, and an absent one is left absent rather than given a
-        // stand-in name. That is not tidiness: under ExternalAuthentication
-        // the identity provider decides who the session runs as, and Trino
-        // reads a `User` that disagrees with the token's identity as an
-        // impersonation request and refuses the connection. Inventing a name
-        // here would make the connector's own "External authentication"
-        // advanced option fail every time. connect_params.rs's
-        // PARAM_EXTERNAL_AUTHENTICATION carries the same reasoning for the
-        // driver side.
+        // stand-in name: a name the user did not choose would run their
+        // queries as somebody else. Odbc.DataSource rejects the resulting
+        // empty record with "The connection string is invalid. no properties
+        // were defined", which is the failure for a missing User.
         Credential = Extension.CurrentCredential(),
         CredentialConnectionString =
             if Credential[AuthenticationKind]? = "UsernamePassword" then
