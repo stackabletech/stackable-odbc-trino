@@ -229,4 +229,37 @@ mod tests {
              does not render; it would be reachable only by hand-editing M"
         );
     }
+
+    /// The connector offers no option that needs the driver to prompt.
+    ///
+    /// Power BI calls `SQLDriverConnectW` with `SQL_DRIVER_NOPROMPT` on every
+    /// connection, and the driver refuses the interactive login under it, so
+    /// an option selecting that login can only ever fail. Offered anyway, it
+    /// fails as a generic "couldn't authenticate" that reads like a wrong
+    /// password.
+    #[test]
+    fn connector_offers_no_option_that_needs_a_prompt() {
+        use crate::backend::types::connect_params::{
+            PARAM_EXTERNAL_AUTH_TIMEOUT, PARAM_EXTERNAL_AUTHENTICATION,
+        };
+        const NEEDS_A_PROMPT: [&str; 2] =
+            [PARAM_EXTERNAL_AUTHENTICATION, PARAM_EXTERNAL_AUTH_TIMEOUT];
+
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        let listed = quoted_names(block_after(connector, "Config_AdvancedOptions = {", "};"));
+        let rendered = prefixed_names(
+            block_after(connector, "StackableTrinoODBC.OptionsType = type [", "];"),
+            "optional ",
+        );
+
+        let offered: Vec<&str> = NEEDS_A_PROMPT
+            .into_iter()
+            .filter(|k| listed.iter().chain(&rendered).any(|o| o == k))
+            .collect();
+        assert!(
+            offered.is_empty(),
+            "the connector offers {offered:?}, which only works when the driver \
+             may prompt, and Power BI always connects with SQL_DRIVER_NOPROMPT"
+        );
+    }
 }
