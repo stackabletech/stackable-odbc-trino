@@ -37,6 +37,40 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "powerbi",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "bearerOnly": false,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "consentRequired": false,
+      "fullScopeAllowed": true,
+      "redirectUris": [
+        "https://oauth.powerbi.com/views/oauthredirect.html"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "access.token.lifespan": "120"
+      },
+      "protocolMappers": [
+        {
+          "name": "trino-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "trino",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
     }
   ],
   "users": [
@@ -48,6 +82,7 @@
       "lastName": "User",
       "email": "@KEYCLOAK_USER@@example.invalid",
       "requiredActions": [],
+      "realmRoles": ["default-roles-@KEYCLOAK_REALM@"],
       "credentials": [
         { "type": "password", "value": "@KEYCLOAK_PASSWORD@", "temporary": false }
       ]

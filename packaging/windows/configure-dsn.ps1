@@ -110,7 +110,7 @@ $script:Fields = @(
 
     # --- Authentication ----------------------------------------------------
     @{ Key='user';       Label='User';          Tab='Authentication'; Type='Text'
-       Help='Username. Optional under external authentication, where the identity provider supplies it.' }
+       Help='Username. Optional under external authentication or with an access token, where the identity comes from the login or the token.' }
     @{ Key='password';   Label='Password';      Tab='Authentication'; Type='Secret'
        Help='Password for Basic authentication.' }
     @{ Key='accesstoken'; Label='Access token'; Tab='Authentication'; Type='Secret'

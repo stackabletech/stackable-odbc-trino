@@ -116,7 +116,7 @@ The keys most people need:
 |-----|----------|---------|
 | `Host` | Yes | Trino coordinator hostname |
 | `Port` | Yes | Coordinator port |
-| `User` | Yes¹ | Username. Alias: `UID`. ¹Optional under `ExternalAuthentication`, where the login supplies it |
+| `User` | Yes¹ | Username. Alias: `UID`. ¹Optional under `ExternalAuthentication` or with `AccessToken`, where the identity comes from the login or the token |
 | `Password` | No | Password. Alias: `PWD` |
 | `Catalog` | No | Catalog to start in |
 | `Schema` | No | Schema to start in |
@@ -132,7 +132,7 @@ The authoritative list is `src/backend/types/connect_params.rs`.
 |-----|----------|---------|
 | `Host` | Yes | Trino coordinator hostname |
 | `Port` | Yes | Coordinator port |
-| `User` | Yes¹ | Username (Basic Auth). Alias: `UID`. ¹Optional under `ExternalAuthentication`, where the identity provider supplies it |
+| `User` | Yes¹ | Username (Basic Auth). Alias: `UID`. ¹Optional under `ExternalAuthentication` or with `AccessToken`, where the identity comes from the login or the token |
 | `Password` | No | Password (Basic Auth). Alias: `PWD` |
 | `Protocol` | No | `https` (default) or `http` |
 | `Catalog` | No | Default catalog |

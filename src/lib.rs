@@ -262,4 +262,364 @@ mod tests {
              may prompt, and Power BI always connects with SQL_DRIVER_NOPROMPT"
         );
     }
+
+    /// The redirect URI Power BI Desktop and the Power BI service watch for at
+    /// the end of a connector's OAuth login. The identity provider's client
+    /// must list exactly this string.
+    const POWER_BI_REDIRECT_URI: &str = "https://oauth.powerbi.com/views/oauthredirect.html";
+
+    /// The connector declares an `OAuth` credential kind, and its login is the
+    /// authorization-code flow with a PKCE S256 challenge.
+    ///
+    /// Power BI, not the driver, shows the sign-in window, which is what makes
+    /// an interactive login possible under `SQL_DRIVER_NOPROMPT`. Without
+    /// `Refresh`, a report would need a fresh sign-in each time the access
+    /// token expired.
+    #[test]
+    fn connector_declares_oauth_with_pkce() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        // The record closes at the kind's own indentation; the nested `OAuth`
+        // record closes deeper.
+        let authentication = block_after(connector, "Authentication = [", "\n    ],");
+
+        for kind in ["OAuth = [", "UsernamePassword = []", "Implicit = []"] {
+            assert!(
+                authentication.contains(kind),
+                "the Authentication record must declare {kind}; got {authentication}"
+            );
+        }
+        for function in ["StartLogin", "FinishLogin", "Refresh"] {
+            assert!(
+                authentication.contains(&format!("{function} = {function}")),
+                "the OAuth kind must wire up {function}; got {authentication}"
+            );
+        }
+
+        assert!(
+            connector.contains("code_challenge_method = \"S256\""),
+            "the login must send a PKCE challenge with method S256"
+        );
+        assert!(
+            connector.contains("code_verifier"),
+            "the token request must carry the PKCE verifier"
+        );
+        assert!(
+            connector.contains(&format!("\"{POWER_BI_REDIRECT_URI}\"")),
+            "the connector must redirect to {POWER_BI_REDIRECT_URI}, the URI Power BI watches"
+        );
+    }
+
+    /// The connector carries no client secret.
+    ///
+    /// A `.mez` is a zip anybody with the report can open, so a secret in it is
+    /// public. PKCE is what lets a public client do without one.
+    #[test]
+    fn connector_oauth_has_no_client_secret() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        let code: String = connector
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+
+        // Anchors the check: with no OAuth requests at all, the absence of a
+        // secret would hold vacuously.
+        assert!(
+            code.contains("client_id ="),
+            "the OAuth requests must identify the client by client_id"
+        );
+        assert!(
+            !code.contains("client_secret"),
+            "the connector must not send a client secret; it ships to every user"
+        );
+    }
+
+    /// Under `OAuth` the connector hands the driver the access token, and never
+    /// a password.
+    ///
+    /// The token names the identity, so the driver needs no `User` with it, and
+    /// a `Password` beside it would be a second credential for the driver to
+    /// choose between.
+    #[test]
+    fn connector_oauth_credential_sends_no_password() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        let mapping = block_after(connector, "CredentialConnectionString =", "\n\n");
+        let oauth = block_after(mapping, "= \"OAuth\" then", "else if");
+
+        assert!(
+            oauth.contains("AccessToken = Credential[access_token]"),
+            "the OAuth branch must pass the access token as AccessToken; got {oauth}"
+        );
+        assert!(
+            connection_string_keys().contains(&"accesstoken"),
+            "AccessToken must be a key connect_params.rs accepts"
+        );
+        assert!(
+            !oauth.contains("Password"),
+            "the OAuth branch must not send a Password; got {oauth}"
+        );
+    }
+
+    /// The connector with its `//` comment lines removed, lower-cased.
+    fn connector_code() -> String {
+        include_str!("../connector/StackableTrinoODBC.pq")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase()
+    }
+
+    /// The `OAuthConfig` helper, which turns the data source path into the
+    /// sign-in configuration. It ends at the first blank line.
+    fn oauth_config_block() -> &'static str {
+        block_after(
+            include_str!("../connector/StackableTrinoODBC.pq"),
+            "OAuthConfig = (",
+            "\n\n",
+        )
+    }
+
+    /// The connector names no identity provider of its own.
+    ///
+    /// One connector serves every deployment, so the issuer and the client come
+    /// from the connection dialog. An issuer, an endpoint path or a client ID
+    /// compiled in would be the test stack's, or one customer's, shipped to
+    /// everybody.
+    #[test]
+    fn connector_has_no_compiled_in_identity_provider() {
+        let code = connector_code();
+
+        for forbidden in [
+            "localhost",
+            "/protocol/openid-connect",
+            "realms/",
+            "\"powerbi\"",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "the connector must not compile in an identity provider, but contains {forbidden}"
+            );
+        }
+    }
+
+    /// The issuer and client ID are dialog fields marked `DataSource.Path`.
+    ///
+    /// Power BI hands `StartLogin` and `Refresh` only the data source path, the
+    /// required parameters plus the optional ones marked as path, so an
+    /// unmarked field would never reach the sign-in. They come after `options`
+    /// so that existing reports, which pass at most seven arguments, keep their
+    /// positions.
+    #[test]
+    fn connector_identity_provider_fields_are_path_parameters() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        let contents = block_after(
+            connector,
+            "StackableTrinoODBC.ContentsType = type function (",
+            ") as table meta [",
+        );
+        let Some(options) = contents.find("optional options as") else {
+            panic!("ContentsType must declare optional options; got {contents}");
+        };
+
+        for name in ["oauthIssuer", "oauthClientId"] {
+            let opener = format!("optional {name} as (type text meta [");
+            let Some(position) = contents.find(&opener) else {
+                panic!("ContentsType must declare {opener}; got {contents}");
+            };
+            assert!(
+                position > options,
+                "{name} must come after options, so existing positional calls keep working"
+            );
+            let meta = block_after(&contents[position..], "meta [", "])");
+            assert!(
+                meta.contains("DataSource.Path = true"),
+                "{name} must be marked DataSource.Path = true to reach the sign-in; got {meta}"
+            );
+        }
+
+        let implementation = block_after(connector, "StackableTrinoODBCImpl = (", ") as table =>");
+        for parameter in [
+            "optional oauthIssuer as text",
+            "optional oauthClientId as text",
+        ] {
+            assert!(
+                implementation.contains(parameter),
+                "StackableTrinoODBCImpl must accept {parameter}; got {implementation}"
+            );
+        }
+    }
+
+    /// `OAuth` is the last credential kind, so the dialog does not open on it.
+    ///
+    /// It needs the two identity-provider fields, which most connections leave
+    /// empty.
+    #[test]
+    fn connector_lists_oauth_last() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+        let authentication = block_after(connector, "Authentication = [", "\n    ],");
+        let position = |kind: &str| {
+            let Some(found) = authentication.find(kind) else {
+                panic!("the Authentication record must declare {kind}; got {authentication}");
+            };
+            found
+        };
+
+        assert!(
+            position("OAuth = [") > position("UsernamePassword = []"),
+            "OAuth must be listed after UsernamePassword; got {authentication}"
+        );
+        assert!(
+            position("OAuth = [") > position("Implicit = []"),
+            "OAuth must be listed after Implicit; got {authentication}"
+        );
+    }
+
+    /// The endpoints come from OpenID Connect discovery, never from a path
+    /// built onto the issuer.
+    ///
+    /// Identity providers lay their endpoints out differently, and some put the
+    /// token endpoint on another host than the issuer.
+    #[test]
+    fn connector_reads_endpoints_from_discovery() {
+        let code = connector_code();
+
+        for needle in [
+            "/.well-known/openid-configuration",
+            "[authorization_endpoint]",
+            "[token_endpoint]",
+        ] {
+            assert!(
+                code.contains(needle),
+                "the connector must read its endpoints from discovery; {needle} is missing"
+            );
+        }
+    }
+
+    /// An issuer typed with a trailing `/` still works.
+    ///
+    /// Discovery appends `/.well-known/...`, and the discovery document's
+    /// `issuer` is compared with the configured one, so both need the slash
+    /// removed.
+    #[test]
+    fn connector_trims_a_trailing_slash_from_the_issuer() {
+        let config = oauth_config_block();
+
+        assert!(
+            config.contains("Text.TrimEnd("),
+            "the configured issuer must lose a trailing / before use; got {config}"
+        );
+    }
+
+    /// The issuer must be `https`, and must be the issuer discovery names.
+    ///
+    /// RFC 6749 requires TLS for both endpoints, and OpenID Connect Discovery
+    /// 1.0 section 4.3 requires the document's `issuer` to match the URL it
+    /// was fetched for; otherwise a document could send the sign-in elsewhere.
+    #[test]
+    fn connector_requires_https_and_a_matching_issuer() {
+        let config = oauth_config_block();
+
+        assert!(
+            config.contains("\"https://\""),
+            "OAuthConfig must require an https issuer; got {config}"
+        );
+        assert!(
+            config.contains("[issuer]"),
+            "OAuthConfig must compare the discovery document's issuer; got {config}"
+        );
+    }
+
+    /// Both endpoints the discovery document names must be `https` as well.
+    ///
+    /// RFC 6749 sections 3.1 and 3.2 require TLS at the authorization and
+    /// token endpoints, and the token request carries the authorization code
+    /// and the PKCE verifier.
+    #[test]
+    fn connector_requires_https_endpoints() {
+        let config = oauth_config_block();
+        let check = block_after(config, "isHttps = (value) =>", ",\n");
+
+        assert!(
+            check.contains("\"https://\""),
+            "isHttps must test for an https:// prefix; got {check}"
+        );
+        for field in ["authorization_endpoint", "token_endpoint"] {
+            assert!(
+                config.contains(&format!("not isHttps(document[{field}])")),
+                "OAuthConfig must refuse a {field} that is not https; got {config}"
+            );
+        }
+    }
+
+    /// The discovered issuer loses its trailing `/` too before the comparison.
+    ///
+    /// Providers differ on whether the issuer they publish ends in a slash, so
+    /// trimming only the configured side would refuse a provider whose
+    /// document keeps one.
+    #[test]
+    fn connector_compares_the_issuer_with_trailing_slashes_trimmed() {
+        let config = oauth_config_block();
+
+        assert!(
+            config.contains("Text.TrimEnd(discoveredIssuer, \"/\")"),
+            "the discovery document's issuer must lose a trailing / before the comparison; \
+             got {config}"
+        );
+    }
+
+    /// Power BI's connection test rebuilds the call from the data source path,
+    /// so it must pass one argument per parameter, with the identity-provider
+    /// fields last, in their positions.
+    #[test]
+    fn connector_test_connection_passes_the_identity_provider_fields() {
+        let connector = include_str!("../connector/StackableTrinoODBC.pq");
+
+        // A parameter is a line at the list's own indentation; its type's meta
+        // record is indented deeper.
+        let contents = block_after(
+            connector,
+            "StackableTrinoODBC.ContentsType = type function (",
+            ") as table meta [",
+        );
+        let parameters = contents
+            .lines()
+            .filter(|line| {
+                let Some(rest) = line.strip_prefix("    ") else {
+                    return false;
+                };
+                !rest.starts_with(' ') && !rest.starts_with("//") && rest.contains(" as ")
+            })
+            .count();
+
+        let test_connection = block_after(
+            connector,
+            "TestConnection = (dataSourcePath) =>",
+            "Authentication = [",
+        );
+        let list = block_after(test_connection, "{", "}");
+        let elements: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|element| !element.is_empty())
+            .collect();
+
+        assert_eq!(
+            elements.first(),
+            Some(&"\"StackableTrinoODBC.Contents\""),
+            "TestConnection must name the function first; got {elements:?}"
+        );
+        assert_eq!(
+            elements.len(),
+            parameters + 1,
+            "TestConnection must pass one argument per ContentsType parameter ({parameters}); \
+             got {elements:?}"
+        );
+        assert_eq!(
+            elements[elements.len() - 2..],
+            ["json[oauthIssuer]?", "json[oauthClientId]?"],
+            "TestConnection must pass the identity-provider fields last; got {elements:?}"
+        );
+    }
 }

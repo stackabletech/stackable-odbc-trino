@@ -23,16 +23,26 @@ Usage:
     python3 integration-tests/suites/test_oauth.py [path/to/libstackable_odbc_trino.so]
 """
 
+import base64
 import ctypes
+import hashlib
+import http.cookiejar
 import json
 import os
+import re
+import secrets
 import shlex
+import ssl
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from harness import Results, Stack  # noqa: E402
+from oauth_browser import login_form_action  # noqa: E402
 from odbc_abi import (  # noqa: E402
     SQL_ATTR_ODBC_VERSION,
     SQL_DRIVER_COMPLETE,
@@ -48,9 +58,14 @@ from odbc_abi import (  # noqa: E402
     SQL_SUCCESS_WITH_INFO,
     diag_message,
     load,
+    read_wide_info,
     sqlstate,
     w,
 )
+
+# SQLGetInfo's SQL_USER_NAME, which the driver answers from Trino's own
+# `current_user` rather than from the connection string.
+SQL_USER_NAME = 47
 
 # SQLGetData C type, for reading `current_user` back as text.
 SQL_C_CHAR = 1
@@ -75,6 +90,216 @@ ABANDON_BUDGET_SECONDS = 5
 NAMED = "localhost"
 
 IMPOSTOR = "impostor"
+
+# Power BI's own redirect URI, which is what the `powerbi` Keycloak client
+# registers. The browser never reaches it here: the authorization `code` is read
+# off the Location header of the redirect that points at it.
+POWERBI_CLIENT = "powerbi"
+POWERBI_REDIRECT = "https://oauth.powerbi.com/views/oauthredirect.html"
+
+
+class _StopAtRedirectUri(urllib.request.HTTPRedirectHandler):
+    """Refuses to follow the redirect to Power BI's redirect URI.
+
+    Following it would fetch a page on the public internet. The refusal surfaces
+    as an `HTTPError` whose headers carry the `Location` with the `code`.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if newurl.startswith(POWERBI_REDIRECT):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def decode_jwt_payload(token):
+    """The claims of a JWT, unverified: the test reads them, Trino verifies."""
+    part = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def audience(claims):
+    aud = claims.get("aud")
+    return [aud] if isinstance(aud, str) else (aud or [])
+
+
+def pkce_authorization_code(stack, verifier, scope="openid"):
+    """Run the authorization request as Power BI would, and return the `code`.
+
+    The login form is completed with the realm user, using the form logic from
+    `oauth_browser.py`. The redirect to Power BI is not followed.
+    """
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    query = urllib.parse.urlencode(
+        {
+            "client_id": POWERBI_CLIENT,
+            "response_type": "code",
+            "redirect_uri": POWERBI_REDIRECT,
+            "scope": scope,
+            "state": secrets.token_urlsafe(8),
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+    )
+    op = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context(cafile=stack.get("CA_CERT"))
+        ),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        _StopAtRedirectUri(),
+    )
+
+    def send(url, data=None):
+        req = urllib.request.Request(
+            url,
+            data=urllib.parse.urlencode(data).encode() if data else None,
+            headers={"User-Agent": "stackable-odbc-trino-test-browser"},
+        )
+        try:
+            with op.open(req, timeout=30) as resp:
+                return resp.status, resp.geturl(), resp.read().decode("utf-8", "replace"), {}
+        except urllib.error.HTTPError as e:
+            return e.code, e.geturl(), e.read().decode("utf-8", "replace"), dict(e.headers)
+
+    issuer = stack.get("KEYCLOAK_ISSUER")
+    status, page_url, page, _headers = send(f"{issuer}/protocol/openid-connect/auth?{query}")
+    if status != 200:
+        raise RuntimeError(f"authorization request answered HTTP {status}: {page[:200]!r}")
+    action = login_form_action(page, page_url)
+    if action is None:
+        raise RuntimeError(f"no login form at {page_url}")
+    status, _url, _page, headers = send(
+        action,
+        {
+            "username": stack.get("KEYCLOAK_USER"),
+            "password": stack.get("KEYCLOAK_PASSWORD"),
+            "credentialId": "",
+        },
+    )
+    location = headers.get("Location", "")
+    if not location.startswith(POWERBI_REDIRECT):
+        raise RuntimeError(f"login answered HTTP {status} with no redirect to Power BI")
+    params = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+    if "code" not in params:
+        raise RuntimeError(f"redirect carries no code: {sorted(params)}")
+    return params["code"][0]
+
+
+def token_request(stack, fields):
+    """POST to the token endpoint and return the JSON answer."""
+    ctx = ssl.create_default_context(cafile=stack.get("CA_CERT"))
+    req = urllib.request.Request(
+        f"{stack.get('KEYCLOAK_ISSUER')}/protocol/openid-connect/token",
+        data=urllib.parse.urlencode(fields).encode(),
+    )
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+        return json.load(resp)
+
+
+def pkce_token(stack, scope="openid"):
+    """A Power BI style token response: authorization code + S256 PKCE, no secret."""
+    verifier = secrets.token_urlsafe(48)
+    code = pkce_authorization_code(stack, verifier, scope)
+    return token_request(
+        stack,
+        {
+            "grant_type": "authorization_code",
+            "client_id": POWERBI_CLIENT,
+            "code": code,
+            "redirect_uri": POWERBI_REDIRECT,
+            "code_verifier": verifier,
+        },
+    )
+
+
+def compose_admin_password():
+    """The Keycloak bootstrap admin's password, read from compose.yaml."""
+    path = os.path.join(os.path.dirname(SUITES_DIR), "stack", "compose.yaml")
+    with open(path, encoding="utf-8") as f:
+        m = re.search(r"KC_BOOTSTRAP_ADMIN_PASSWORD:\s*(\S+)", f.read())
+    if not m:
+        raise RuntimeError("no KC_BOOTSTRAP_ADMIN_PASSWORD in compose.yaml")
+    return m.group(1).strip("\"'")
+
+
+class KeycloakAdmin:
+    """Just enough of Keycloak's admin REST API to take a mapper off a client."""
+
+    def __init__(self, stack):
+        self.ctx = ssl.create_default_context(cafile=stack.get("CA_CERT"))
+        issuer = stack.get("KEYCLOAK_ISSUER")
+        self.base = issuer.replace("/realms/", "/admin/realms/")
+        master = issuer.rsplit("/realms/", 1)[0] + "/realms/master"
+        body = urllib.parse.urlencode(
+            {
+                "grant_type": "password",
+                "client_id": "admin-cli",
+                "username": "kcadmin",
+                "password": compose_admin_password(),
+            }
+        ).encode()
+        req = urllib.request.Request(f"{master}/protocol/openid-connect/token", data=body)
+        with urllib.request.urlopen(req, timeout=30, context=self.ctx) as resp:
+            self.token = json.load(resp)["access_token"]
+
+    def call(self, method, path, payload=None):
+        req = urllib.request.Request(
+            self.base + path,
+            method=method,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=30, context=self.ctx) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else None
+
+    def client(self, client_id):
+        found = self.call("GET", "/clients?clientId=" + urllib.parse.quote(client_id))
+        if not found:
+            raise RuntimeError(f"Keycloak has no client {client_id!r}")
+        return found[0]
+
+
+def canonical_audience_mapper():
+    """The `powerbi` client's audience mapper exactly as realm-trino.json defines
+    it, which is what a restore must put back."""
+    path = os.path.join(os.path.dirname(SUITES_DIR), "stack", "keycloak", "realm-trino.json")
+    with open(path, encoding="utf-8") as f:
+        realm = json.load(f)
+    client = next(c for c in realm["clients"] if c["clientId"] == POWERBI_CLIENT)
+    return next(m for m in client["protocolMappers"] if m["name"] == "trino-audience")
+
+
+def reset_audience_mappers(admin, base, wanted):
+    """Make `wanted` the only audience mapper on the client.
+
+    Deletes every audience mapper that is there (a leftover included), then
+    posts `wanted`. A failed DELETE does not stop the POST, so a restore still
+    runs when the listing or a delete misbehaves; the first error is raised
+    afterwards.
+    """
+    first_error = None
+    try:
+        for m in admin.call("GET", base) or []:
+            if m.get("protocolMapper") == "oidc-audience-mapper":
+                try:
+                    admin.call("DELETE", f"{base}/{m['id']}")
+                except Exception as e:  # noqa: BLE001
+                    first_error = first_error or e
+    except Exception as e:  # noqa: BLE001
+        first_error = e
+    try:
+        admin.call("POST", base, wanted)
+    except Exception as e:  # noqa: BLE001
+        first_error = first_error or e
+    if first_error:
+        raise first_error
 
 
 class Shim:
@@ -520,6 +745,171 @@ def scenario_noprompt_is_refused(lib, stack, shim):
         disconnect(lib, env, dbc)
 
 
+def scenario_a_pkce_token_reaches_trino(lib, stack):
+    """What Power BI does, minus Power BI: a public client, authorization code
+    with S256 PKCE and no secret, then the token as `AccessToken`.
+
+    The connection names no `User`: the token identifies the session user.
+    """
+    try:
+        # Scope as the connector requests it, so a refresh token is issued.
+        response = pkce_token(stack, "openid offline_access")
+        token = response["access_token"]
+    except Exception as e:  # noqa: BLE001 - the IdP half failing is the finding
+        R.check("the PKCE flow yields an access token", False, f"{type(e).__name__}: {e}")
+        return
+    R.ok("the PKCE flow yields an access token")
+    claims = decode_jwt_payload(token)
+    aud = audience(claims)
+    R.check(
+        "the token's audience contains the Trino client",
+        stack.get("OAUTH_CLIENT_ID") in aud,
+        f"aud is {aud!r}",
+    )
+    R.check(
+        "the token was issued to the powerbi client",
+        claims.get("azp") == POWERBI_CLIENT,
+        f"azp is {claims.get('azp')!r}",
+    )
+    refresh = response.get("refresh_token")
+    R.check("the token response carries a refresh_token", bool(refresh))
+    connect_and_check_user(lib, stack, token, "", with_info=True)
+    if not refresh:
+        return
+    try:
+        refreshed = token_request(
+            stack,
+            {
+                "grant_type": "refresh_token",
+                "client_id": POWERBI_CLIENT,
+                "refresh_token": refresh,
+            },
+        )
+    except Exception as e:  # noqa: BLE001
+        R.check(
+            "a refresh_token exchange with client_id only succeeds",
+            False,
+            f"{type(e).__name__}: {e}",
+        )
+        return
+    R.ok("a refresh_token exchange with client_id only succeeds")
+    new_token = refreshed["access_token"]
+    new_aud = audience(decode_jwt_payload(new_token))
+    R.check(
+        "the refreshed token's audience still contains the Trino client",
+        stack.get("OAUTH_CLIENT_ID") in new_aud,
+        f"aud is {new_aud!r}",
+    )
+    connect_and_check_user(lib, stack, new_token, "refreshed ")
+
+
+def connect_and_check_user(lib, stack, token, which, with_info=False):
+    """Connect with `AccessToken` and no `User`, and read the session user."""
+    ret, env, dbc = odbc_connect(
+        lib,
+        stack.conn_str(Host=NAMED, User=None, Password=None, AccessToken=token),
+        SQL_DRIVER_NOPROMPT,
+    )
+    try:
+        if not check_connected(lib, dbc, ret, f"the {which}AccessToken with no User connects to Trino"):
+            return
+        user = scalar(lib, dbc, "SELECT current_user")
+        R.check(
+            f"the session user comes from the {which}bearer token",
+            user == stack.get("TRINO_USER"),
+            f"current_user is {user!r}",
+        )
+        if with_info:
+            info_user = read_wide_info(lib, dbc, SQL_USER_NAME)
+            R.check(
+                "SQL_USER_NAME reports the token's identity, not an empty string",
+                info_user == stack.get("TRINO_USER"),
+                f"SQL_USER_NAME is {info_user!r}",
+            )
+    finally:
+        disconnect(lib, env, dbc)
+
+
+def scenario_a_pkce_token_without_trino_audience_is_refused(lib, stack):
+    """Trino accepts a token from another client only when `aud` names it. With
+    the audience mapper on the `powerbi` client swapped for one naming `account`,
+    the token reaches Trino as a 401, which the driver reports as 28000. The
+    realm file's mapper is restored afterwards, whatever happens.
+
+    `User` is supplied here only so the connection names the same identity the
+    token carries; the refusal is the audience's.
+    """
+    try:
+        admin = KeycloakAdmin(stack)
+        client = admin.client(POWERBI_CLIENT)
+    except Exception as e:  # noqa: BLE001 - a missing client is the finding
+        R.check("the powerbi client is reachable through the admin API", False, f"{type(e).__name__}: {e}")
+        return
+    base = f"/clients/{client['id']}/protocol-mappers/models"
+    canonical = canonical_audience_mapper()
+    # The mapper is swapped for one naming another client rather than just
+    # removed: with no `aud` claim at all Trino accepts the token (measured), and
+    # the contract being pinned is that a token whose audience names somebody
+    # else is refused.
+    other = {
+        "name": "other-audience",
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-audience-mapper",
+        "consentRequired": False,
+        "config": {
+            "included.client.audience": "account",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+        },
+    }
+    token = None
+    try:
+        # Heals what an aborted earlier run left behind, then swaps.
+        reset_audience_mappers(admin, base, canonical)
+        reset_audience_mappers(admin, base, other)
+        token = pkce_token(stack)["access_token"]
+    except Exception as e:  # noqa: BLE001 - the IdP half failing is the finding
+        R.check(
+            "a token is obtained with the audience mapper swapped",
+            False,
+            f"{type(e).__name__}: {e}",
+        )
+        return
+    finally:
+        # Unconditional: restores from the realm file's definition, never from
+        # what was read live, so a leftover `other-audience` cannot be "restored".
+        reset_audience_mappers(admin, base, canonical)
+    aud = audience(decode_jwt_payload(token))
+    R.check(
+        "with the mapper swapped the token's audience omits Trino",
+        stack.get("OAUTH_CLIENT_ID") not in aud,
+        f"aud is {aud!r}",
+    )
+    ret, env, dbc = odbc_connect(
+        lib,
+        stack.conn_str(
+            Host=NAMED, User=stack.get("TRINO_USER"), Password=None, AccessToken=token
+        ),
+        SQL_DRIVER_NOPROMPT,
+    )
+    try:
+        state = sqlstate(lib, SQL_HANDLE_DBC, dbc)
+        message = diag_message(lib, SQL_HANDLE_DBC, dbc)
+        R.check(
+            "a token without the Trino audience is refused",
+            ret == SQL_ERROR,
+            f"returned {ret}",
+        )
+        R.check(
+            "the refusal reports 28000",
+            state == INVALID_AUTH_SPEC,
+            f"state is {state!r}: {message}",
+        )
+        R.check("the diagnostic carries the 401", "401" in message, f"message is {message!r}")
+    finally:
+        disconnect(lib, env, dbc)
+
+
 def main():
     stack = Stack.load()
     driver = sys.argv[1] if len(sys.argv) > 1 else stack.get("DRIVER_PATH")
@@ -546,6 +936,10 @@ def main():
     print("\n--- a login that does not succeed ---")
     scenario_an_abandoned_login_times_out(lib, stack, shim)
     scenario_a_refused_login_reports_28000(lib, stack, shim)
+
+    print("\n--- a Power BI style PKCE token, no browser ---")
+    scenario_a_pkce_token_reaches_trino(lib, stack)
+    scenario_a_pkce_token_without_trino_audience_is_refused(lib, stack)
 
     print("\n--- who is allowed to prompt ---")
     scenario_noprompt_is_refused(lib, stack, shim)

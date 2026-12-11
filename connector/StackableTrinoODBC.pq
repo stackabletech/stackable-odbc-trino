@@ -119,7 +119,8 @@ StackableTrinoODBC.ContentsType = type function (
     optional user as (type text meta [
         Documentation.FieldCaption = "User",
         Documentation.FieldDescription =
-            "Ignored when you sign in with a username and password, which supplies its own. "
+            "Ignored with a username and password. Leave empty with OAuth: the sign-in "
+            & "supplies the identity, and a different name is refused as impersonation. "
             & "Required otherwise."
     ]),
     optional protocol as (type text meta [
@@ -128,6 +129,22 @@ StackableTrinoODBC.ContentsType = type function (
     ]),
     optional options as (StackableTrinoODBC.OptionsType meta [
         Documentation.FieldCaption = "Advanced options"
+    ]),
+    // Only the OAuth 2.0 sign-in reads these two. DataSource.Path is what
+    // carries them into StartLogin and Refresh, which receive the data source
+    // path and nothing else; it also means a different issuer or client is a
+    // different data source, with its own stored credential.
+    optional oauthIssuer as (type text meta [
+        Documentation.FieldCaption = "OAuth issuer URL",
+        Documentation.FieldDescription =
+            "Only for OAuth 2.0 sign-in: your identity provider's issuer URL, for example https://idp.example.com. Leave empty otherwise.",
+        DataSource.Path = true
+    ]),
+    optional oauthClientId as (type text meta [
+        Documentation.FieldCaption = "OAuth client ID",
+        Documentation.FieldDescription =
+            "Only for OAuth 2.0 sign-in: the client ID registered for Power BI at your identity provider. Leave empty otherwise.",
+        DataSource.Path = true
     ])
 ) as table meta [
     Documentation.Name = "Stackable Trino"
@@ -203,7 +220,11 @@ StackableTrinoODBCImpl = (
     optional schema as text,
     optional user as text,
     optional protocol as text,
-    optional options as record
+    optional options as record,
+    // Read by the OAuth sign-in through the data source path, never passed to
+    // the driver: the access token is all it needs.
+    optional oauthIssuer as text,
+    optional oauthClientId as text
 ) as table =>
     let
         // Matches the driver's own default. An unencrypted connection should
@@ -267,6 +288,13 @@ StackableTrinoODBCImpl = (
         // Credentials: PowerBI supplies username/password via the
         // credential system. Map them to the ODBC connection string.
         //
+        // Under OAuth the access token from the sign-in goes to the driver as
+        // AccessToken. The token names the identity, so no User is invented;
+        // one the user typed into the dialog is still passed, and Trino judges
+        // a disagreeing one as an impersonation request. Power BI calls Refresh
+        // below once the access token has expired, and the next evaluation
+        // connects with the new token; the driver never refreshes it itself.
+        //
         // Under any other credential kind the `User` argument is passed
         // through, and an absent one is left absent rather than given a
         // stand-in name: a name the user did not choose would run their
@@ -277,6 +305,9 @@ StackableTrinoODBCImpl = (
         CredentialConnectionString =
             if Credential[AuthenticationKind]? = "UsernamePassword" then
                 [User = Credential[Username], Password = Credential[Password]]
+            else if Credential[AuthenticationKind]? = "OAuth" then
+                [AccessToken = Credential[access_token]]
+                    & (if user <> null then [User = user] else [])
             else if user <> null then
                 [User = user]
             else
@@ -472,13 +503,259 @@ StackableTrinoODBC = [
             port = json[port],
             catalog = json[catalog]
         in
-            {"StackableTrinoODBC.Contents", server, port, catalog},
+            // Positional, in StackableTrinoODBC.ContentsType's order: the four
+            // nulls are schema, user, protocol and options. Adding or moving a
+            // parameter means updating this list; the test
+            // connector_test_connection_passes_the_identity_provider_fields in
+            // src/lib.rs fails until the two agree.
+            {
+                "StackableTrinoODBC.Contents",
+                server,
+                port,
+                catalog,
+                null,
+                null,
+                null,
+                null,
+                json[oauthIssuer]?,
+                json[oauthClientId]?
+            },
+    // OAuth is last so the credential dialog does not open on the one kind
+    // that needs the two identity-provider fields filled in.
     Authentication = [
         UsernamePassword = [],
-        Implicit = []
+        Implicit = [],
+        OAuth = [
+            StartLogin = StartLogin,
+            FinishLogin = FinishLogin,
+            Refresh = Refresh,
+            Label = Extension.LoadString("OAuthLabel")
+        ]
     ],
     Label = Extension.LoadString("DataSourceLabel")
 ];
+
+// ---------------------------------------------------------------------------
+// OAuth 2.0 sign-in: authorization code with PKCE
+// ---------------------------------------------------------------------------
+//
+// Power BI shows the identity provider's sign-in page in its own window and
+// stores the tokens and decides when to refresh them; the connector builds the
+// sign-in URL and makes the token requests.
+// That is what makes an interactive login possible at all: Power BI connects
+// with SQL_DRIVER_NOPROMPT, under which the driver's own
+// ExternalAuthentication flow is refused.
+//
+// The client is public and sends no secret. A .mez is a zip that anybody with
+// the connector can open, so a secret in it would be public. PKCE (RFC 7636)
+// binds the authorization code to a verifier that never leaves this machine
+// until the token request, which is what stands in for the secret.
+
+// The identity provider is whatever the connection dialog names: the issuer
+// URL and the client ID registered there for Power BI. Both reach the sign-in
+// through the data source path, and the endpoints are read from the issuer's
+// OpenID Connect discovery document rather than built from the issuer, since
+// identity providers lay them out differently.
+OAuthRedirectUri = "https://oauth.powerbi.com/views/oauthredirect.html";
+
+// The sign-in configuration for one data source path, or an error saying
+// which part is missing or wrong. The issuer must be https (RFC 6749 sections
+// 3.1 and 3.2), and the discovery document must name it as its issuer (OpenID
+// Connect Discovery 1.0 section 4.3), so a document cannot send the sign-in
+// to some other provider, and both endpoints it names must be https too.
+// Surrounding spaces are dropped from both fields, so a value of spaces counts
+// as empty, and trailing / from both issuers before they are compared,
+// because discovery appends a path and providers differ on whether the issuer
+// ends in one. A request that fails outright, an
+// unreachable host or a certificate Windows does not trust, is reported the
+// same way as a bad status, naming the discovery URL.
+OAuthConfig = (dataSourcePath as text) as record =>
+    let
+        path = Json.Document(dataSourcePath),
+        configuredIssuer = Text.Trim(path[oauthIssuer]?),
+        clientId = Text.Trim(path[oauthClientId]?),
+        incomplete =
+            configuredIssuer = null or configuredIssuer = ""
+                or clientId = null or clientId = "",
+        issuer = Text.TrimEnd(configuredIssuer, "/"),
+        url = issuer & "/.well-known/openid-configuration",
+        response = Web.Contents(url, [
+            ManualStatusHandling = {400, 401, 403, 404, 500, 502, 503}
+        ]),
+        status = try Value.Metadata(response)[Response.Status],
+        parsed = try Json.Document(response),
+        document = parsed[Value],
+        discoveredIssuer = document[issuer]?,
+        comparableIssuer =
+            if discoveredIssuer is text then Text.TrimEnd(discoveredIssuer, "/") else null,
+        // `and` short-circuits, so a value that is not text is refused rather
+        // than raising inside Text.StartsWith.
+        isHttps = (value) =>
+            value is text and Text.StartsWith(value, "https://", Comparer.OrdinalIgnoreCase),
+        shown = (value) => if value is text then value else "a value that is not text",
+        fail = (message as text) => error Error.Record("Stackable Trino", message),
+        unreadable = "Could not read the OpenID Connect discovery document at " & url & ": "
+    in
+        if incomplete then
+            fail(
+                "OAuth 2.0 sign-in needs both 'OAuth issuer URL' and 'OAuth client ID' "
+                    & "in the connection dialog."
+            )
+        else if not Text.StartsWith(issuer, "https://", Comparer.OrdinalIgnoreCase) then
+            fail("The OAuth issuer URL must start with https://: " & issuer)
+        else if status[HasError] then
+            fail(unreadable & status[Error][Message])
+        else if status[Value] <> 200 then
+            fail(unreadable & "HTTP " & Text.From(status[Value]))
+        else if parsed[HasError] then
+            fail(unreadable & parsed[Error][Message])
+        else if not (document is record) then
+            fail(unreadable & "not a JSON object")
+        else if comparableIssuer <> issuer then
+            fail(
+                "The discovery document at " & url & " names the issuer "
+                    & (
+                        if discoveredIssuer is text then discoveredIssuer
+                        else if discoveredIssuer = null then "none"
+                        else "a value that is not text"
+                    )
+                    & ", not " & issuer & "."
+            )
+        else if document[authorization_endpoint]? = null then
+            fail("The discovery document at " & url & " has no authorization_endpoint.")
+        else if document[token_endpoint]? = null then
+            fail("The discovery document at " & url & " has no token_endpoint.")
+        else if not isHttps(document[authorization_endpoint]) then
+            fail(
+                "The discovery document at " & url & " gives an authorization_endpoint"
+                    & " that does not use https: " & shown(document[authorization_endpoint])
+            )
+        else if not isHttps(document[token_endpoint]) then
+            fail(
+                "The discovery document at " & url & " gives a token_endpoint"
+                    & " that does not use https: " & shown(document[token_endpoint])
+            )
+        else
+            [
+                ClientId = clientId,
+                AuthorizationEndpoint = document[authorization_endpoint],
+                TokenEndpoint = document[token_endpoint]
+            ];
+
+// offline_access is what makes the identity provider issue a refresh token.
+// Without one Refresh has nothing to exchange, and every expired access token
+// would mean signing in again.
+OAuthScope = "openid offline_access";
+
+OAuthWindowWidth = 720;
+OAuthWindowHeight = 1024;
+
+// Base64url without padding, as RFC 7636 section 4.2 requires of the
+// challenge.
+OAuthBase64Url = (bytes as binary) as text =>
+    let
+        base64 = Binary.ToText(bytes, BinaryEncoding.Base64),
+        unpadded = Text.TrimEnd(base64, "="),
+        urlSafe = Text.Replace(Text.Replace(unpadded, "+", "-"), "/", "_")
+    in
+        urlSafe;
+
+// The verifier is two GUIDs: 72 characters, inside RFC 7636's 43 to 128, all
+// of them from its unreserved set. Power BI hands Context back to FinishLogin
+// unchanged, which is how the verifier, and the token endpoint and client
+// read here, reach the token request. resourceUrl is the data source path.
+StartLogin = (resourceUrl, state, display) =>
+    let
+        config = OAuthConfig(resourceUrl),
+        verifier = Text.NewGuid() & Text.NewGuid(),
+        challenge = OAuthBase64Url(
+            Crypto.CreateHash(CryptoAlgorithm.SHA256, Text.ToBinary(verifier, TextEncoding.Ascii))
+        ),
+        query = [
+            client_id = config[ClientId],
+            response_type = "code",
+            scope = OAuthScope,
+            code_challenge_method = "S256",
+            code_challenge = challenge,
+            state = state,
+            redirect_uri = OAuthRedirectUri
+        ],
+        // RFC 6749 section 3.1 lets the authorization endpoint carry a query
+        // of its own, which must be kept when the sign-in parameters are added.
+        separator = if Text.Contains(config[AuthorizationEndpoint], "?") then "&" else "?"
+    in
+        [
+            LoginUri = config[AuthorizationEndpoint] & separator & Uri.BuildQueryString(query),
+            CallbackUri = OAuthRedirectUri,
+            WindowHeight = OAuthWindowHeight,
+            WindowWidth = OAuthWindowWidth,
+            Context = [
+                Verifier = verifier,
+                TokenEndpoint = config[TokenEndpoint],
+                ClientId = config[ClientId]
+            ]
+        ];
+
+// A refused sign-in arrives on the callback as ?error=..., not as a code.
+FinishLogin = (context, callbackUri, state) =>
+    let
+        callback = Uri.Parts(callbackUri)[Query]
+    in
+        if callback[error]? <> null then
+            OAuthError(callback)
+        else
+            OAuthTokenRequest(context[TokenEndpoint], [
+                grant_type = "authorization_code",
+                code = callback[code],
+                code_verifier = context[Verifier],
+                client_id = context[ClientId],
+                redirect_uri = OAuthRedirectUri
+            ]);
+
+// Refresh gets no Context, so the configuration is read again from the data
+// source path.
+Refresh = (resourceUrl, refreshToken) =>
+    let
+        config = OAuthConfig(resourceUrl)
+    in
+        OAuthTokenRequest(config[TokenEndpoint], [
+            grant_type = "refresh_token",
+            refresh_token = refreshToken,
+            client_id = config[ClientId]
+        ]);
+
+// The token endpoint answers a rejected request with a 4xx and a JSON body,
+// so those statuses are handled here to reach the body rather than ending in
+// a bare HTTP error. The record returned on success is the token response
+// itself, which is what Power BI stores: access_token, refresh_token and
+// expires_in.
+OAuthTokenRequest = (tokenEndpoint as text, form as record) as record =>
+    let
+        response = Web.Contents(tokenEndpoint, [
+            Content = Text.ToBinary(Uri.BuildQueryString(form)),
+            Headers = [
+                #"Content-Type" = "application/x-www-form-urlencoded",
+                Accept = "application/json"
+            ],
+            ManualStatusHandling = {400, 401, 403}
+        ]),
+        body = Json.Document(response)
+    in
+        if body[error]? <> null then
+            OAuthError(body)
+        else
+            body;
+
+// RFC 6749 names the human-readable text error_description, which is what
+// Keycloak sends; error alone is a code such as invalid_grant.
+OAuthError = (failure as record) =>
+    error Error.Record(
+        failure[error],
+        if failure[error_description]? <> null then
+            failure[error_description]
+        else
+            failure[error]
+    );
 
 // ---------------------------------------------------------------------------
 // Publishing metadata

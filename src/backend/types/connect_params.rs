@@ -398,8 +398,9 @@ fn parse_bool(key: &str, raw: &str) -> Result<bool, TrinoError> {
 pub(crate) struct TrinoConnectParams {
     host: String,
     port: u16,
-    /// `None` only under `ExternalAuthentication`, where the identity provider
-    /// supplies it and `X-Trino-User` is left off entirely.
+    /// `None` only under `ExternalAuthentication` or with an `AccessToken`,
+    /// where the identity provider or the token supplies it and
+    /// `X-Trino-User` is left off entirely.
     user: Option<String>,
     password: Redacted<Option<String>>,
     access_token: Redacted<Option<String>>,
@@ -449,7 +450,7 @@ impl TrinoConnectParams {
     }
 
     /// `None` leaves `X-Trino-User` off, which only `ExternalAuthentication`
-    /// permits; see the field.
+    /// or an `AccessToken` permits; see the field.
     pub fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -616,16 +617,20 @@ impl TryFrom<&ConnectParams> for TrinoConnectParams {
             None => false,
             Some(v) => parse_bool(PARAM_EXTERNAL_AUTHENTICATION, v)?,
         };
-        // Required, except when the identity provider decides who you are.
-        // Trino takes the user from the authenticated identity when
+        let access_token = params
+            .get(PARAM_ACCESS_TOKEN)
+            .or_else(|| params.get(PARAM_TOKEN))
+            .map(str::to_string);
+        // Required, except when the identity provider or the token decides who
+        // you are. Trino takes the user from the authenticated identity when
         // `X-Trino-User` is absent, and reads one that *disagrees* with that
         // identity as an impersonation request, so under
-        // `ExternalAuthentication` a name we asked the operator to invent would
-        // be refused for their own account. `SessionUser` is how impersonation
-        // is asked for explicitly.
+        // `ExternalAuthentication`, or with a bearer `AccessToken`, a name we
+        // asked the operator to invent would be refused for their own account.
+        // `SessionUser` is how impersonation is asked for explicitly.
         let user = match params.user() {
             Ok(u) => Some(u.to_string()),
-            Err(_) if external_authentication => None,
+            Err(_) if external_authentication || access_token.is_some() => None,
             Err(_) => {
                 return Err(TrinoError::MissingParam {
                     name: "user".into(),
@@ -633,10 +638,6 @@ impl TryFrom<&ConnectParams> for TrinoConnectParams {
             }
         };
         let password = params.password().map(str::to_string);
-        let access_token = params
-            .get(PARAM_ACCESS_TOKEN)
-            .or_else(|| params.get(PARAM_TOKEN))
-            .map(str::to_string);
         // Matched case-insensitively and validated: an unrecognised or
         // differently-cased value must not silently fall back to plaintext,
         // because the password is only sent over a secure transport.
@@ -972,6 +973,36 @@ mod tests {
     #[test]
     fn user_is_still_required_without_external_authentication() {
         let e = parse_err("Host=localhost;Port=8080");
+        assert!(
+            matches!(&e, TrinoError::MissingParam { name } if name == "user"),
+            "got {e:?}"
+        );
+    }
+
+    /// A bearer token names the identity just as the interactive login does,
+    /// so asking the operator for a `User` as well would only invite a
+    /// disagreement Trino reads as impersonation.
+    #[test]
+    fn access_token_without_user_leaves_the_user_unset() {
+        let p = parse("Host=h;Port=8443;Protocol=https;AccessToken=t");
+        assert_eq!(p.user(), None);
+    }
+
+    #[test]
+    fn token_alias_without_user_leaves_the_user_unset() {
+        let p = parse("Host=h;Port=8443;Protocol=https;Token=t");
+        assert_eq!(p.user(), None);
+    }
+
+    #[test]
+    fn access_token_with_user_keeps_it() {
+        let p = parse("Host=h;Port=8443;Protocol=https;AccessToken=t;User=alice");
+        assert_eq!(p.user(), Some("alice"));
+    }
+
+    #[test]
+    fn no_user_and_no_identity_source_is_still_an_error() {
+        let e = parse_err("Host=h;Port=8443;Protocol=https");
         assert!(
             matches!(&e, TrinoError::MissingParam { name } if name == "user"),
             "got {e:?}"

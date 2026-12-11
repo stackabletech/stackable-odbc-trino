@@ -49,4 +49,7 @@
   <data name="DataSourceLabel" xml:space="preserve">
     <value>Stackable Trino</value>
   </data>
+  <data name="OAuthLabel" xml:space="preserve">
+    <value>OAuth 2.0 sign-in</value>
+  </data>
 </root>
