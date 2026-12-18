@@ -12,11 +12,6 @@ targets = [
 [advisories]
 yanked = "deny"
 ignore = [
-    # https://rustsec.org/advisories/RUSTSEC-2024-0436
-    # The "paste" crate is no longer maintained. Transitive dependency via
-    # trino-rust-client. No direct usage in our code, minimal impact.
-    # Same ignore as operator-rs.
-    "RUSTSEC-2024-0436",
     # https://rustsec.org/advisories/RUSTSEC-2026-0543
     # https://rustsec.org/advisories/RUSTSEC-2026-0555
     # "chrono" and "chrono-tz" are no longer maintained, and no version is
@@ -51,11 +46,9 @@ private = { ignore = true }
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Two Stackable repositories are allowed, each with a TODO on its dependency in
-# Cargo.toml: the Trino client is taken from Stackable's fork until its changes
-# are released upstream, and stackable-odbc-core is taken from git until it is
-# published to crates.io. Any other git dependency still fails the gate.
+# One Stackable repository is allowed, with a TODO on its dependency in
+# Cargo.toml: stackable-odbc-core is taken from git until it is published to
+# crates.io. Any other git dependency still fails the gate.
 allow-git = [
   "https://github.com/stackabletech/stackable-odbc-core.git",
-  "https://github.com/stackabletech/trino-rust-client.git",
 ]

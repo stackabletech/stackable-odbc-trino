@@ -78,7 +78,7 @@ This matters for correctness beyond fetching. Core infers cursor state from
 it is published to crates.io:
 
 ```toml
-stackable-odbc-core = { git = "https://github.com/stackabletech/stackable-odbc-core.git", tag = "v0.1.0" }
+stackable-odbc-core = { git = "https://github.com/stackabletech/stackable-odbc-core.git", tag = "v0.1.2" }
 ```
 
 `Cargo.toml` carries a matching `TODO`, and `deny.toml` allows the repository by
@@ -94,11 +94,11 @@ committed or shipped. `CONTRIBUTING.md` gives the snippet, and the SBOM gate in
 `packaging/test-sbom.sh` fails if a path-sourced component other than the root
 package reaches a release artifact.
 
-`Cargo.toml` carries a second `TODO`, on `trino-rust-client`. That dependency is
-a git dependency on the fork's `stackable-main` branch, with the `spooling`
-feature enabled, and it switches back to a crates.io version dep once the fork's
-changes are released upstream. The API to read when checking what the client can
-express is that branch, not the published crate.
+`trino-rust-client` is an ordinary crates.io dependency, with the `spooling`
+feature enabled. `fuzz/Cargo.toml` names the same version, and the two move
+together. The API to read when checking what the client can express is the
+published crate, whose source is
+[nudibranches-tech/trino-rust-client](https://github.com/nudibranches-tech/trino-rust-client).
 
 | Concern | Owner |
 |---------|-------|
@@ -1747,8 +1747,7 @@ unsigned, and the code-signing certificate that would change that is an open
 `TODO` in the workflow.
 
 Publishing to crates.io is disabled (`publish = false`) and blocked anyway while
-`stackable-odbc-core` and `trino-rust-client` are git dependencies, which
-crates.io does not accept.
+`stackable-odbc-core` is a git dependency, which crates.io does not accept.
 
 ### The release archives
 
@@ -2054,8 +2053,8 @@ document.
 Enrichment exists because syft's raw output is not shippable. `cargo-auditable`
 embeds only name, version and source kind, so **no component carries a license**,
 and a git or path dependency emits a purl indistinguishable from a crates.io
-package. A scanner resolving `pkg:cargo/trino-rust-client@0.11.0` would reach
-the real upstream crate, which is not what shipped. Enrichment fills every
+package. A scanner resolving `pkg:cargo/stackable-odbc-core@0.1.2` would look on
+crates.io for a crate that came from git. Enrichment fills every
 license from `cargo metadata`, rewrites a git dependency's purl to carry
 `?vcs_url=` with the **resolved commit** rather than the branch or tag, and
 marks a path dependency `pkg:generic` plus a `stackable:cargo-source` property.
@@ -2077,7 +2076,7 @@ Finalize also builds the part of the dependency graph syft cannot know.
 **Every `bom-ref` becomes the component's own purl**, and the graph is rewritten
 to match. Syft derives a bom-ref from the purl it first saw, so enrichment's
 rewrites never reach it: a git dependency keeps a bare
-`pkg:cargo/trino-rust-client@0.11.0` ref beside a purl carrying the resolved
+`pkg:cargo/stackable-odbc-core@0.1.2` ref beside a purl carrying the resolved
 commit, and the path-sourced root package keeps a `pkg:cargo` ref beside a
 `pkg:generic` purl. That leaves the document contradicting itself, and the bare
 string is exactly what enrichment exists to remove. Since bom-refs must be

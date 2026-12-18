@@ -275,8 +275,8 @@ syft "$ARTIFACT" -o cyclonedx-json="$RAW" --quiet
 # --- enrich ----------------------------------------------------------------
 # cargo-auditable embeds only name, version and source kind, so syft's output
 # carries no licenses, and a git or path dependency is indistinguishable from a
-# crates.io package. A scanner resolving pkg:cargo/trino-rust-client@0.11.0
-# would reach the real upstream crate, which is not what shipped.
+# crates.io package. A scanner resolving pkg:cargo/stackable-odbc-core@0.1.2
+# would look on crates.io for a crate that came from git.
 #
 # Everything below keys off cargo metadata's source *kind*, never off a crate
 # name, so a dependency moving between path, git and crates.io needs no change
