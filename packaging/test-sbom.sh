@@ -24,11 +24,9 @@ check() {
 # The purl sbom.sh should emit for a git-sourced package, built from what
 # Cargo.lock actually resolved.
 #
-# Derived rather than written out as a literal, because both git dependencies
-# move: the fork tracks a branch, and core's tag is bumped per release. A
-# hardcoded commit turns every routine bump into a failure of this suite, which
-# is what happened. The fork's rev moved and the literal here did not, so the
-# check reported a defect that was only a stale expectation.
+# Derived rather than written out as a literal, because core's tag is bumped
+# per release. A hardcoded commit would turn every routine bump into a failure
+# of this suite that is only a stale expectation.
 #
 # This still asserts the real property. The commit comes from the lockfile, not
 # from the SBOM, so a purl naming a branch name, a truncated rev or the wrong
@@ -49,19 +47,16 @@ locked_git_purl() {
   ' "$REPO_ROOT/Cargo.lock"
 }
 
-FORK_PURL="$(locked_git_purl trino-rust-client)"
 CORE_PURL="$(locked_git_purl stackable-odbc-core)"
 
 # Aborts rather than running on. An empty expectation compares equal to nothing
 # the SBOM emits, so the checks below would still fail, but they would blame
-# the SBOM for a lockfile the helper could not read. Once either dependency
-# moves to crates.io, delete its checks rather than letting this fire.
-for named in "trino-rust-client=$FORK_PURL" "stackable-odbc-core=$CORE_PURL"; do
-  if [ -z "${named#*=}" ]; then
-    echo "ERROR: Cargo.lock records no git source for ${named%%=*}." >&2
-    exit 1
-  fi
-done
+# the SBOM for a lockfile the helper could not read. Once core moves to
+# crates.io, delete its checks rather than letting this fire.
+if [ -z "$CORE_PURL" ]; then
+  echo "ERROR: Cargo.lock records no git source for stackable-odbc-core." >&2
+  exit 1
+fi
 
 if [ ! -f "$SO" ]; then
   echo "Building the release artifact with cargo auditable..."
@@ -75,19 +70,15 @@ SPDX="$WORK/libstackable_odbc_trino.so.spdx.json"
 
 check "SBOM file is written" "$([ -f "$SBOM" ] && echo yes || echo no)" "yes"
 check "SPDX file is written" "$([ -f "$SPDX" ] && echo yes || echo no)" "yes"
-check "component count" "$(jq '.components | length' "$SBOM")" "167"
+check "component count" "$(jq '.components | length' "$SBOM")" "165"
 
 check "every component is licensed" \
   "$(jq '[.components[] | select((.licenses // []) | length == 0)] | length' "$SBOM")" "0"
 
 check "no bare pkg:cargo purl on a git or path dep" \
   "$(jq '[.components[] | select(.purl != null)
-         | select(.name == "trino-rust-client" or .name == "stackable-odbc-core")
+         | select(.name == "stackable-odbc-core")
          | select(.purl | test("^pkg:cargo/[^?]*$"))] | length' "$SBOM")" "0"
-
-check "the fork purl names an immutable commit" \
-  "$(jq -r '.components[] | select(.name == "trino-rust-client") | .purl' "$SBOM")" \
-  "$FORK_PURL"
 
 check "syft cpe23 noise is stripped" \
   "$(jq '[.components[].properties[]? | select(.name | startswith("syft:cpe23"))] | length' "$SBOM")" "0"
@@ -156,8 +147,7 @@ check "every bom-ref is the component's own purl" \
 
 check "no bom-ref carries a bare pkg:cargo purl on a git or path dep" \
   "$(jq '[.components[]
-          | select(.name == "trino-rust-client" or .name == "stackable-odbc-core"
-                   or .name == "stackable-odbc-trino")
+          | select(.name == "stackable-odbc-core" or .name == "stackable-odbc-trino")
           | select(."bom-ref" | test("^pkg:cargo/[^?]*$"))] | length' "$SBOM")" "0"
 
 # The native components arrive from the fragment with a purl and nothing else,
@@ -226,9 +216,9 @@ check "SPDX carries the subject's dependencies" \
          | .spdxElementId] | sort | join(",")' "$SPDX")" \
   "$(jq -r '[.packages[] | select(.name == "stackable-odbc-trino" or .name == "unixodbc") | .SPDXID] | sort | join(",")' "$SPDX")"
 
-check "SPDX carries the fork's vcs_url purl" \
-  "$(jq -r '[.packages[] | select(.name == "trino-rust-client") | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator] | first' "$SPDX")" \
-  "$FORK_PURL"
+check "SPDX carries core's vcs_url purl" \
+  "$(jq -r '[.packages[] | select(.name == "stackable-odbc-core") | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator] | first' "$SPDX")" \
+  "$CORE_PURL"
 
 check "SPDX carries the native component" \
   "$(jq '[.packages[] | select(.name == "unixodbc")] | length' "$SPDX")" "1"

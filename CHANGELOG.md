@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `trino-rust-client` is taken from crates.io, version 0.13.0, instead of from
+  Stackable's fork, whose changes are now released upstream.
+- Over TLS, the hybrid post-quantum key exchange `X25519MLKEM768` is now offered
+  first instead of last.
+- Updated `stackable-odbc-core` to 0.1.2 and every locked dependency to its
+  latest compatible version.
+
+### Fixed
+
+- With `Encoding` set, the driver now releases each spooled segment after
+  reading it. The acknowledgement was sent with the wrong HTTP method and
+  refused with `405 Method Not Allowed`, so segments stayed in object storage
+  until the coordinator's `fs.segment.ttl` expired.
+- With `Encoding` set, a spooled segment served by object storage is now
+  verified against the platform's trust store as well as `Certificate`.
+  `Certificate` alone was used before, which refused a storage endpoint with a
+  publicly issued certificate. `TlsVerify=ca` now relaxes the hostname check for
+  the coordinator only.
+- With `Encoding` set, a spooled segment whose download is cut off is now
+  retried, and the resulting error no longer contains the presigned URL.
+
 ## [0.3.0] — 2026-12-18
 
 ### Added
